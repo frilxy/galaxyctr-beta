@@ -15,6 +15,12 @@ GalaxyCTR runs *Super Mario Galaxy* (USA and Japan) on the New 3DS family. It is
 the 3DS. It is not an emulator.
 
 > [!NOTE]
+> **This fork is archived.** It adds the Japanese version (`RMGJ01`) to GalaxyCTR, which is what
+> lets a Chinese localization patch for the Japanese disc be applied
+> ([how](docs/LOCALIZATION.md)). Upstream development continues at
+> [Im-Monee/galaxyctr-beta](https://github.com/Im-Monee/galaxyctr-beta).
+
+> [!NOTE]
 > **No game data is included.** You need your own copy of the game. The builder makes
 > everything from it, on your computer.
 
