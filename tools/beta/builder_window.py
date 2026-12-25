@@ -2416,7 +2416,7 @@ class QuestionCard(Glass):
             explanation = ("An FTP app on the 3DS receives the files over Wi-Fi, no card needed. "
                            "Or put the 3DS's SD card into this computer.")
         elif kind == "disc":
-            explanation = ("The USA release (RMGE01), as ISO, WBFS, RVZ, WIA, CISO, GCZ or NFS. "
+            explanation = ("USA (RMGE01) or Japan (RMGJ01, experimental), as ISO, WBFS, RVZ, WIA, CISO, GCZ or NFS. "
                            "You can also drop the file on this window.")
         elif kind == "folder":
             explanation = "About 9 GB are needed there. The drive that holds the disc image is a good choice."
@@ -3286,7 +3286,7 @@ class StartPage(QWidget):
         chips = QHBoxLayout()
         chips.setSpacing(10)
         chips.addStretch(1)
-        for text, color, icon in (("Your own USA disc (RMGE01)", CYAN, "star"), ("New 3DS, New 3DS XL, New 2DS XL", ICE, "mario"),
+        for text, color, icon in (("USA or Japan (experimental)", CYAN, "star"), ("New 3DS, New 3DS XL, New 2DS XL", ICE, "mario"),
                                   ("Your saves are kept", GOOD, "save")):
             chip = Chip(text, color, icon=icon)
             chips.addWidget(chip)

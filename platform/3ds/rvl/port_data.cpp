@@ -23,6 +23,7 @@
 #include "host.h"
 #include <revolution/types.h>
 #include <stdio.h>
+#include <string.h>
 
 // The game's headers declare these as "extern const u8 name[]" (for example
 // include/Game/System/GalaxyInfoTable.hpp). That header is not included here on
@@ -65,9 +66,31 @@ namespace {
     }
 }  // namespace
 
+// ############################################################################
+// # Read the disc ID once at startup. Older USA installs have no marker.      #
+// ############################################################################
+static bool sJapaneseRelease;
+
+extern "C" int rvlIsJapaneseRelease(void) {
+    return sJapaneseRelease;
+}
+
 // Called by the host's main() right after rvlInit, before the game starts (host.h).
 extern "C" void rvlLoadPortData(void) {
     loadPortFile("StoryProgressTable.bcsv", cStoryProgressTable, sizeof(cStoryProgressTable));
     loadPortFile("GalaxyInfoTable.bcsv", cGalaxyInfoTable, sizeof(cGalaxyInfoTable));
     loadPortFile("ErrorMessageArchive.arc", cErrorMessageArchive, sizeof(cErrorMessageArchive));
+
+    const char* path = "sdmc:/smg/port/GameVersion.txt";
+    void* file = hostFileOpenMode(path, 1);
+    if (file != nullptr) {
+        char id[6];
+        long size = hostFileSizeMode(file);
+        long count = hostFileReadNext(file, id, sizeof(id));
+        hostFileCloseMode(file);
+        if (size != 6 || count != 6 || (memcmp(id, "RMGJ01", 6) && memcmp(id, "RMGE01", 6))) {
+            hostFatal("Invalid disc ID in %s. Run the converter again.", path);
+        }
+        sJapaneseRelease = memcmp(id, "RMGJ01", 6) == 0;
+    }
 }

@@ -1559,17 +1559,6 @@ NATIVE_UPDATES = (
 # # are cut out of the user's own main.dol (sys/main.dol, next to the files folder of the      #
 # # extraction), converted like every other game file, and written there.                      #
 # ##############################################################################################
-# The USA main.dol, as Petari's Wii build checks it (config/RMGE01/build.sha1 in Petari's repository).
-MAIN_DOL_SHA1 = "9a71008ae1ee9010e267fa67d1f0b0d4f0e895dd"
-# File name on the SD card, then its address and size in RMGE01's main.dol
-# (config/RMGE01/symbols.txt: cStoryProgressTable, cGalaxyInfoTable, cErrorMessageArchive).
-PORT_DATA = (
-    ("StoryProgressTable.bcsv", 0x8053C620, 0x1E0),
-    ("GalaxyInfoTable.bcsv", 0x8053C800, 0xD20),
-    ("ErrorMessageArchive.arc", 0x8053DFE0, 0x9AC0),
-)
-
-
 def _port_data_folder(root):
     """sdmc:/smg/port beside sdmc:/smg/files."""
     return root.parent / "port"
@@ -1593,13 +1582,30 @@ def _dol_bytes(dol, address, size):
         start = int.from_bytes(dol[0x48 + index * 4 : 0x4C + index * 4], "big")
         length = int.from_bytes(dol[0x90 + index * 4 : 0x94 + index * 4], "big")
         if start <= address and address + size <= start + length:
-            return dol[offset + address - start : offset + address - start + size]
+            data_offset = offset + address - start
+            if data_offset + size > len(dol):
+                raise ValueError(f"DOL section for 0x{address:08X} extends beyond the file")
+            return dol[data_offset : data_offset + size]
     raise ValueError(f"address 0x{address:08X} is in no section of main.dol")
+
+
+def check_disc_marker(root, game_id):
+    """Reject mismatched cached data before copying or updating any files."""
+    marker = _port_data_folder(root) / "GameVersion.txt"
+    try:
+        stored = marker.read_bytes()
+    except FileNotFoundError:
+        return  # New conversions and older USA installs have no marker.
+    except OSError as error:
+        raise SystemExit(f"Cannot read {marker}: {error}") from error
+    if stored != game_id.encode("ascii"):
+        raise SystemExit(f"{marker} does not match {game_id}. Choose a separate folder for this disc.")
 
 
 def _port_data_missing(root):
     folder = _port_data_folder(root)
-    return [name for name, _, _ in PORT_DATA if not (folder / name).is_file()]
+    required = ("StoryProgressTable.bcsv", "GalaxyInfoTable.bcsv", "ErrorMessageArchive.arc", "GameVersion.txt")
+    return [name for name in required if not (folder / name).is_file()]
 
 
 # ##############################################################################################
@@ -1751,6 +1757,8 @@ def main():
         action="store_true",
         help="only write the console's file cache (smg/cache) for an already converted folder",
     )
+    parser.add_argument("--version", choices=("RMGE01", "RMGJ01"), default="RMGE01",
+                        help="game release for main.dol data extraction (default: RMGE01)")
     parser.add_argument("--nw4c-audio", help="the original AudioRes folder: its audio converted into <files>/NW4C (needs pysar-core), then exit")
     parser.add_argument("--gui", action="store_true", help="open the graphical interface")
     parser.add_argument("--validated", action="store_true", help=argparse.SUPPRESS)  # the GUI validated already
@@ -1803,6 +1811,7 @@ def main():
             archive.extractall(module_dir)
         sys.path.insert(0, module_dir)
         from build_files import Converter, SKIPPED_DIRS
+        import game_versions
         import movie
         import j3d
         import yaz0
@@ -2064,10 +2073,9 @@ def main():
             if outdated:
                 print(f"Updated {len(outdated)} files from {originals}")
             _files_version_path(root).write_text(str(FILES_VERSION), encoding="ascii")
-            write_port_data(root, originals)
 
         def write_port_data(root, originals):
-            """The data files of main.dol into smg/port (block "Game data kept inside main.dol")."""
+            """Extract the three data files from the verified disc executable."""
             if not _port_data_missing(root):
                 return
             dol_path = _main_dol_for(originals, root)
@@ -2078,20 +2086,26 @@ def main():
                       "start without it. Choose the original extracted game files (the folder Dolphin made, "
                       "with sys/main.dol next to files/) and run the converter again.")
                 return
+            version = game_versions.SUPPORTED_VERSIONS[args.version]
             dol = dol_path.read_bytes()
-            if hashlib.sha1(dol).hexdigest() != MAIN_DOL_SHA1:
-                raise SystemExit(f"{dol_path} is not the main.dol of Super Mario Galaxy (USA, RMGE01) as the disc "
-                                 "has it. Extract the game again with Dolphin.")
+            if hashlib.sha1(dol).hexdigest() != version.main_dol_sha1:
+                raise SystemExit(f"{dol_path} is not the original {args.version} main.dol. Check the disc and region.")
             folder = _port_data_folder(root)
             folder.mkdir(parents=True, exist_ok=True)
-            for name, address, size in PORT_DATA:
+            for name, address, size in version.port_data:
                 write_atomically(folder / name, Converter().convert(name, _dol_bytes(dol, address, size)))
                 _log(f"port data: {name}")
-            print(f"Game data from main.dol written to {folder}")
+            write_atomically(folder / "GameVersion.txt", version.game_id.encode("ascii"))
+            _log(f"port data: GameVersion.txt ({version.game_id})")
+            print(f"Game data from {version.game_id} main.dol written to {folder}")
 
         script_path = Path(__file__).resolve()
         first_step = "Missing native models" if args.discover_native else "Native models"
         originals = Path(args.originals).expanduser().resolve() if args.originals else None
+        if not args.discover_native and args.only in (None, "copy", "update"):
+            check_disc_marker(root, args.version)
+            if args.only != "copy":
+                write_port_data(root, originals)
         if fills_folder:
             if originals is None or not originals.is_dir():
                 raise SystemExit("Copying the original files needs --originals with an existing folder.")

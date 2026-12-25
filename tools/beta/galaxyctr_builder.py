@@ -1,7 +1,7 @@
 """GalaxyCTR builder: everything the New 3DS port needs, made from the user's own game disc.
 
 Run it with no arguments and answer its questions. It:
-  1. asks for a disc image of Super Mario Galaxy (USA, RMGE01) and checks it is that game;
+  1. asks for a disc image of Super Mario Galaxy (USA, RMGE01, or Japan, RMGJ01) and checks it is supported;
   2. extracts the disc's data partition (nodtool);
   3. checks main.dol is the original one (SHA-1);
   4. converts the game files for the 3DS (tools/3ds/convert_smg_files.py, the same pipeline the
@@ -69,11 +69,11 @@ RELEASE = os.environ.get("GALAXYCTR_RELEASE", "dev")
 for folder in (REPO / "tools" / "3ds", REPO / "tools" / "3ds" / "builder"):
     sys.path.insert(0, str(folder))
 
-# The disc this port is built for. The main.dol hash is the one the decomp's Wii build matches
-# (config/RMGE01/build.sha1), so a modified or damaged disc is refused here.
-GAME_ID = "RMGE01"
-GAME_REVISION = 0
-MAIN_DOL_SHA1 = "9a71008ae1ee9010e267fa67d1f0b0d4f0e895dd"
+from game_versions import SUPPORTED_VERSIONS, game_version_for_main_dol_sha1
+
+# Game data and executable checks shared with the converter. The port's 3DS build defaults to
+# RMGE01, but the builder accepts the Wii USA and Japan releases.
+GAME_VERSIONS_BY_ID = SUPPORTED_VERSIONS
 
 # Rough space needs, in bytes: the extracted disc plus everything the converter writes next to
 # it (models, cache), and what ends up on the SD card.
@@ -593,8 +593,8 @@ def run_tool(name, *args):
 # # Step 1: the disc image                                                  #
 # #                                                                         #
 # # nodtool reads ISO, RVZ, WIA, WBFS, CISO, GCZ and NFS images alike, and  #
-# # prints the disc's ID and revision. Only the USA release, revision 0,    #
-# # is accepted: the port's code and the converter are made for it.        #
+# # prints the disc's ID and revision. The builder and the converter share  #
+# # the same list of supported game versions.                               #
 # #                                                                         #
 # # Testers saw a good USA image refused once and taken after restarting    #
 # # the builder. Images that cannot be read *yet* explain that: one still   #
@@ -658,13 +658,12 @@ def read_disc_info(image):
     return game_id, revision, title, fmt
 
 
-def disc_problem(path):
-    """Why a file is not a disc image the build takes (a sentence), or None when it is fine;
-    the image's description goes to the output."""
+def check_disc(path):
+    """Return the supported game version and an optional error for the GUI or CLI."""
     if path.is_dir():
-        return "That is a folder. Choose the disc image file itself (.iso, .wbfs, .rvz and the like)."
+        return None, "That is a folder. Choose the disc image file itself (.iso, .wbfs, .rvz and the like)."
     if not path.is_file():
-        return f"The file {path} does not exist. Try again."
+        return None, f"The file {path} does not exist. Try again."
     try:
         game_id, revision, title, fmt = read_disc_info(path)
     except BuildError as error:
@@ -673,22 +672,28 @@ def disc_problem(path):
             said = [line.strip() for line in str(error).splitlines()[1:] if line.strip()]
             reason = ("This file is not a Wii disc image that can be read" +
                       (f" (nodtool: {said[-1][-200:]})" if said else "") + ". Try another one.")
-        return reason
+        return None, reason
     say(f"  {fmt} image: {title} ({game_id}, revision {revision})")
-    if game_id != GAME_ID:
-        region = {"RMGJ01": "the Japanese release", "RMGP01": "the European release",
-                  "RMGK01": "the Korean release"}.get(game_id)
-        return (f"This is {region} of Super Mario Galaxy. Only the USA release (RMGE01) is supported."
-                if region else "This is not Super Mario Galaxy. Only the USA release (RMGE01) is supported.")
-    if revision != GAME_REVISION:
-        return f"Revision {revision} of the disc is not supported, only revision {GAME_REVISION}."
-    return None
+    version = GAME_VERSIONS_BY_ID.get(game_id)
+    if version is None:
+        return None, f"{game_id} is not supported. Supported releases: {', '.join(GAME_VERSIONS_BY_ID)}."
+    if revision != version.revision:
+        return None, f"Revision {revision} of {version.name} is not supported, only revision {version.revision}."
+    return version, None
+
+
+def disc_problem(path):
+    return check_disc(path)[1]
 
 
 def choose_disc(given=None, default=None):
+    return choose_disc_version(given, default)[0]
+
+
+def choose_disc_version(given=None, default=None):
     """The disc image, checked; default (the one chosen last time) is offered first."""
     while True:
-        prompt = "Disc image of Super Mario Galaxy (USA), or drag it here: "
+        prompt = "Disc image of Super Mario Galaxy (USA or Japan), or drag it here: "
         text = clean_path_text(given) if given else ask(prompt, "disc", default if default and Path(default).is_file() else None)
         if given:
             say(f"  {text}")
@@ -697,25 +702,36 @@ def choose_disc(given=None, default=None):
             problem("  Choose the disc image file.")
             continue
         path = Path(text).expanduser()
-        reason = disc_problem(path)
+        version, reason = check_disc(path)
         if reason:
             problem(f"  {reason}")
             continue
-        return path
+        return path, version.game_id
 
 
 def free_space(path):
     return shutil.disk_usage(path).free
 
 
-def extraction_ok(target):
-    """An extraction with the game's files and the original main.dol."""
-    dol = target / "sys" / "main.dol"
-    return (target / "files" / "ObjectData").is_dir() and dol.is_file() \
-        and hashlib.sha1(dol.read_bytes()).hexdigest() == MAIN_DOL_SHA1
+def game_version_from_extraction(target):
+    dol = Path(target) / "sys" / "main.dol"
+    try:
+        return game_version_for_main_dol_sha1(hashlib.sha1(dol.read_bytes()).hexdigest())
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise BuildError(f"Could not read {dol}: {error}") from error
 
 
-def extract_disc(image, work, name="disc", check_space=True):
+def extraction_ok(target, game_id=None):
+    """An extraction with game files and a DOL matching one of the supported releases."""
+    if not (target / "files" / "ObjectData").is_dir():
+        return False
+    version = game_version_from_extraction(target)
+    return version is not None and (game_id is None or version.game_id == game_id)
+
+
+def extract_disc(image, work, name="disc", check_space=True, expected_game_id=None):
     if check_space and free_space(work) < WORK_SPACE:
         raise BuildError(f"Not enough free space in {work}. About {WORK_SPACE >> 30} GB are needed, "
                          f"{free_space(work) >> 30} GB are free. Free some space and run the builder again.")
@@ -729,12 +745,14 @@ def extract_disc(image, work, name="disc", check_space=True):
     dol = partial / "sys" / "main.dol"
     if not (partial / "files" / "ObjectData").is_dir() or not dol.is_file():
         raise BuildError("The disc was extracted, but its files are not where they should be.")
-    if not extraction_ok(partial):
-        raise BuildError("This disc's main.dol is not the original. The disc image is modified or damaged. "
-                         "Make a new copy of your disc.")
-    shutil.rmtree(target, ignore_errors=True)
+    version = game_version_from_extraction(partial)
+    if version is None or (expected_game_id is not None and version.game_id != expected_game_id):
+        raise BuildError("The extracted main.dol does not match a supported, unmodified game release. "
+                         "Make a fresh copy of the selected disc.")
+    if target.exists():
+        raise BuildError(f"{target} already exists. Choose a new folder for the extraction.")
     partial.rename(target)
-    say("  Extracted, and main.dol is the original.")
+    say(f"  Extracted, and {version.name} main.dol is the original.")
     return target
 
 
@@ -833,13 +851,15 @@ def convert_audio(original_files, files):
     say("  The sounds are ready for the 3DS.")
 
 
-def convert_files(disc, originals=None):
+def convert_files(disc, originals=None, game_id="RMGE01"):
     """Converts disc/files in place, or, with the kept original extraction, fills and updates the
     kept converted tree from it: only the files a new release converts differently are redone."""
     import convert_smg_files as converter
 
     saved_argv, saved_out, saved_err = sys.argv, sys.stdout, sys.stderr
-    sys.argv = ["convert_smg_files", "--source", str(disc / "files"), "--native", str(disc / "native"), "--validated"]
+    game_version = GAME_VERSIONS_BY_ID[game_id]
+    sys.argv = ["convert_smg_files", "--source", str(disc / "files"), "--native", str(disc / "native"),
+                "--version", game_version.game_id, "--validated"]
     if originals is not None:
         sys.argv += ["--originals", str(originals / "files")]
     sys.stdout = sys.stderr = ConverterOutput(saved_out)
@@ -1761,12 +1781,46 @@ def check_keep_space(folder):
                          f"in {SETTINGS_NAME}.")
 
 
-def choose_keep_folder(settings, default):
+def kept_version(folder):
+    """Check both trees before updating anything, including the sounds and loading screen."""
+    original = folder / "original"
+    game = folder / "game"
+    if not original.exists() and not game.exists():
+        return None
+    version = game_version_from_extraction(original)
+    if version is None:
+        raise BuildError(f"Missing or unrecognized main.dol in {original}.")
+    if not (original / "files" / "ObjectData").is_dir():
+        raise BuildError(f"Incomplete extraction in {original}.")
+    marker = game / "port" / "GameVersion.txt"
+    try:
+        stored = marker.read_text(encoding="ascii")
+    except FileNotFoundError:
+        # Older USA builds did not write a marker. A first conversion also has none.
+        if (game / "files_version.txt").exists() and version.game_id != "RMGE01":
+            raise BuildError(f"Missing {marker} for the converted files.")
+    except (OSError, UnicodeError) as error:
+        raise BuildError(f"Could not read {marker}: {error}") from error
+    else:
+        if stored != version.game_id:
+            raise BuildError(f"{marker} does not match the {version.game_id} disc.")
+    return version
+
+
+def choose_keep_folder(settings, default, game_id="RMGE01"):
     """Asked when the files are kept for the first time (or the kept folder is gone): where."""
     say(f"  The kept game files need about {KEEP_SPACE >> 30} GB. Choose a drive with that much free space.")
     while True:
         answer = ask(f"Folder for the kept game files (Enter for {default}): ", "folder", str(default))
         folder = Path(answer).expanduser() if answer else default
+        try:
+            previous = kept_version(folder)
+        except BuildError as error:
+            problem(f"  {error} Choose another folder.")
+            continue
+        if previous and previous.game_id != game_id:
+            problem(f"  This folder holds {previous.game_id} files. Choose another folder for {game_id}.")
+            continue
         try:
             folder.mkdir(parents=True, exist_ok=True)
             probe = folder / ".galaxyctr-write-test"
@@ -1785,10 +1839,20 @@ def choose_keep_folder(settings, default):
 
 def kept_folder(settings):
     """The folder of the kept files, when it holds a good original extraction."""
+    return kept_disc(settings)[0]
+
+
+def kept_disc(settings):
     folder = settings.get("work_folder")
-    if folder and extraction_ok(Path(folder) / "original"):
-        return Path(folder)
-    return None
+    if folder:
+        try:
+            version = kept_version(Path(folder))
+        except BuildError as error:
+            say(f"  {error} Choose a disc image and a new folder.")
+        else:
+            if version:
+                return Path(folder), version
+    return None, None
 
 
 def copy_now(disc, cia, settings):
@@ -1866,26 +1930,32 @@ RESULT = {}
 def build(disc_arg=None, sd_arg=None, work_arg=None):
     RESULT.clear()
     say("GalaxyCTR builder: Super Mario Galaxy for New Nintendo 3DS (beta)")
-    say("Everything is made from your own copy of the game. Only the USA release (RMGE01) is supported.")
+    say("Use your own copy of the game: USA (RMGE01) or Japan (RMGJ01, experimental).")
     say("The game needs a New 3DS, New 3DS XL or New 2DS XL.")
     settings = Settings()
     keep = ask_keep_files(settings)
 
     total = 6
     step(1, total, "Disc image")
-    kept = kept_folder(settings) if keep else None
+    kept, previous = kept_disc(settings) if keep else (None, None)
+    if disc_arg or not kept:
+        image, game_id = choose_disc_version(disc_arg, settings.get("disc_image"))
+        settings.set("disc_image", image)
+        if previous and previous.game_id != game_id:
+            kept = None
     if kept:
         image = None
-        say("  Using the game files kept from the last build. The disc image is not needed.")
-        say(f"  They are in {kept}.")
+        game_id = previous.game_id
+        say(f"  Using the {game_id} game files kept from the last build, in {kept}.")
         work = kept
     else:
-        image = choose_disc(disc_arg, settings.get("disc_image"))
-        settings.set("disc_image", image)
         # Work next to the disc image by default: it is on a drive that already holds 4.7 GB of game.
         parent = work_arg or (image.parent if os.access(image.parent, os.W_OK) else None)
         if keep:
-            work = choose_keep_folder(settings, Path(parent or data_home()) / "GalaxyCTR-files")
+            default = Path(parent or data_home()) / f"GalaxyCTR-files-{game_id}"
+            work = choose_keep_folder(settings, default, game_id)
+            if (work / "original").is_dir():  # already checked by choose_keep_folder
+                image = None
         else:
             work = Path(tempfile.mkdtemp(prefix="galaxyctr-", dir=parent))
     if not kept:  # with the kept files, the line before already said where they are
@@ -1904,7 +1974,8 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
                 originals = work / "original"
             else:
                 step(2, total, "Extracting the disc (about a minute)")
-                originals = extract_disc(image, work, "original", check_space=False)  # checked for the whole folder
+                originals = extract_disc(image, work, "original", check_space=False,
+                                         expected_game_id=game_id)
             disc = work / "game"
             make_icon_and_banner(originals, work)
             make_window_graphics(originals / "files")
@@ -1912,17 +1983,17 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             refresh_look_disc(originals / "files", image)
             step(3, total, "Converting the game files for the 3DS (only what changed)")
             convert_audio(originals / "files", disc / "files")
-            convert_files(disc, originals)
+            convert_files(disc, originals, game_id)
         else:
             step(2, total, "Extracting the disc (about a minute)")
-            disc = extract_disc(image, work)
+            disc = extract_disc(image, work, expected_game_id=game_id)
             make_icon_and_banner(disc, work)
             make_window_graphics(disc / "files")
             make_loading_screen(disc / "files", disc)
             refresh_look_disc(disc / "files", image)
             step(3, total, "Converting the game files for the 3DS (this takes a while)")
             convert_audio(disc / "files", disc / "files")  # before the converter rewrites AudioRes
-            convert_files(disc)
+            convert_files(disc, game_id=game_id)
         step(4, total, "Building the CIA")
         cia = make_cia(work)
         failed = False

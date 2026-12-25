@@ -229,7 +229,7 @@ class FirstStart(QWidget):
     def ask(self, error=""):
         self.reveal()
         self.state, self.error = "ask", error
-        self.text = "Choose your Super Mario Galaxy disc image (USA), or drag it here."
+        self.text = "Choose your Super Mario Galaxy disc image (USA or experimental Japan), or drag it here."
         self.choose.show()
         self.later.show()
         self.choose.setFocus()
@@ -454,7 +454,7 @@ def ask_disc(builder):
     follow_disc_icon(builder)  # Linux: no star while the disc image is asked for, or left for later
     folder = ""
     while True:
-        path, _ = QFileDialog.getOpenFileName(None, "Choose your Super Mario Galaxy disc image (USA)", folder,
+        path, _ = QFileDialog.getOpenFileName(None, "Choose your Super Mario Galaxy disc image (USA or experimental Japan)", folder,
                                               "Wii disc images (*.iso *.wbfs *.rvz *.wia *.ciso *.gcz *.nfs);;All files (*)")
         if not path:
             builder.log("First start: the disc was left for later.")
