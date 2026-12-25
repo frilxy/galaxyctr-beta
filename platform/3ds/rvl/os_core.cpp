@@ -25,12 +25,18 @@
 static const u32 kMem1ArenaSize = 20 * 1024 * 1024;
 // With the 96 MB of an Old 3DS, the size of the Wii's arena: the game's scene heaps are made for it.
 static const u32 kMem1ArenaLowSize = 17 * 1024 * 1024;
-static const u32 kMem2ArenaMinSize = 0xE00000 + 24 * 1024 * 1024;
+// The Wii's dummy ARAM takes the bottom 14 MB of MEM2 for JAudio's waves. With NW4C audio no
+// JAudio wave is loaded (snd/OverwriteJAudio.cpp) and it is 1 MB (HeapMemoryWatcher.cpp,
+// GameSystem.cpp, AudParams.cpp, __3DS__): MEM2 is 13 MB smaller, the game's heaps unchanged.
+static const u32 kDummyAramSize = 0x100000;
+static const u32 kDummyAramSaved = 0xE00000 - kDummyAramSize;
+static const u32 kMem2ArenaMinSize = kDummyAramSize + 24 * 1024 * 1024;
 // The Wii's MEM2 arena for this game (0x90000000-0x933E0000), plus headroom: the port's
 // stationed data fill the GDDR3 heaps more than the Wii's apparently do (with the Wii's size,
 // the scene heap left for a stage was 1.8 MB, too small for the bloom textures of
-// EggStarGalaxy), so MEM2 grows by up to 5 MB when the 3DS has the memory.
-static const u32 kMem2ArenaWiiSize = 0x33E0000;
+// EggStarGalaxy), so MEM2 grows by up to 5 MB when the 3DS has the memory. Less the 13 MB of
+// dummy ARAM no longer needed (above).
+static const u32 kMem2ArenaWiiSize = 0x33E0000 - kDummyAramSaved;
 static const u32 kMem2ArenaMaxSize = kMem2ArenaWiiSize + 5 * 1024 * 1024;
 
 // Memory the host keeps for itself from the application heap. Textures and GPU buffers come
@@ -74,7 +80,22 @@ static void initArenas() {
 
     hostLog("Memory: %lu KB free, MEM1 %lu KB, MEM2 %lu KB\n", freeBytes / 1024, mem1Size / 1024, mem2Size / 1024);
     if (mem2Size < kMem2ArenaMinSize) {
-        hostFatal("Not enough memory for the game (%lu KB free).", freeBytes / 1024);
+        // RAM, not SD space: a tester with 19 GB free on the SD read it that way (GitHub issue 6).
+        // A New 3DS can give the app only the smaller memory mode (about 33 MB free), e.g. when it
+        // is started while another CFW app is still open (owner, 24 Nov 2026); started again from
+        // the HOME Menu it gets the full mode. The text stays general: the cause may be another.
+        // Lines of at most 40 characters, the bottom screen's width.
+        hostFatal("Not enough RAM for the game\n"
+                  "(%lu KB free). This is the console's\n"
+                  "memory, not the SD card.\n\n"
+                  "Close the game, go back to the HOME\n"
+                  "Menu and start it again from its icon.\n"
+                  "If it keeps happening, report it in\n"
+                  "#bug-reports on the official GalaxyCTR\n"
+                  "Discord server.\n\n"
+                  "The game needs a New 3DS, New 3DS XL\n"
+                  "or New 2DS XL.",
+                  freeBytes / 1024);
     }
 
     u8* mem1 = static_cast< u8* >(hostAllocAligned(mem1Size, 32));

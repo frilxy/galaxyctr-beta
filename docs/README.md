@@ -6,6 +6,7 @@
 | [BUILDING.md](BUILDING.md) | developers | building the port from source, and what each folder of the repository holds |
 | [DETAILS.md](DETAILS.md) | developers | the design of the port: every major decision and its reason, the checks, how to read the code |
 | [LOCALIZATION.md](LOCALIZATION.md) | players and developers | running the Japanese disc, and drawing its text in Chinese with a fan localization pack |
+| [ROADMAP.md](ROADMAP.md) | contributors | the areas that need work and the current priorities. It changes often. |
 | [PENDING_DECOMP_CHANGES.md](../platform/3ds/PENDING_DECOMP_CHANGES.md) | developers | every change to Petari's decompiled code, with its reason |
 | [HARDWARE_LIMITS.md](../platform/3ds/HARDWARE_LIMITS.md) | developers | Wii effects the 3DS GPU cannot match exactly |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | everyone | how to report a bug, and what to send |

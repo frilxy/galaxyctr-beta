@@ -15,10 +15,9 @@ GalaxyCTR runs *Super Mario Galaxy* (USA and Japan) on the New 3DS family. It is
 the 3DS. It is not an emulator.
 
 > [!NOTE]
-> **This fork is archived.** It adds the Japanese version (`RMGJ01`) to GalaxyCTR, which is what
-> lets a Chinese localization patch for the Japanese disc be applied
-> ([how](docs/LOCALIZATION.md)). Upstream development continues at
-> [Im-Monee/galaxyctr-beta](https://github.com/Im-Monee/galaxyctr-beta).
+> This fork adds Japanese disc support and an optional [Chinese localization workflow](docs/LOCALIZATION.md).
+> Development builds may include changes that are not yet in [Releases](../../releases).
+> [Upstream project](https://github.com/Im-Monee/galaxyctr-beta).
 
 > [!NOTE]
 > **No game data is included.** You need your own copy of the game. The builder makes
@@ -36,7 +35,7 @@ The game is a **public beta**. It targets 30 FPS, and the busiest areas still ru
 |---|---|
 | **Console** | New 3DS, New 3DS XL or New 2DS XL with [Luma3DS](https://github.com/LumaTeam/Luma3DS) and a CIA installer such as FBI. The original 3DS and 2DS are not supported ([why](docs/DETAILS.md#11-new-3ds-only)). |
 | **Game** | your own disc image of *Super Mario Galaxy*, USA (`RMGE01`) or Japan (`RMGJ01`), revision 0: ISO, WBFS, RVZ or another common format |
-| **Computer** | Windows, Linux or macOS, with about 9 GB free |
+| **Computer** | Windows, Linux or macOS, with about 9 GB free and OpenGL 2.1 or newer |
 | **SD card** | about 2 GB free |
 | **Sound** | the file `sdmc:/3ds/dspfirm.cdc`. Run the homebrew app DSP1 once to create it. |
 
@@ -45,14 +44,17 @@ The game is a **public beta**. It targets 30 FPS, and the busiest areas still ru
 1. Download the builder for your system from [Releases](../../releases/latest).
 2. Put it in a folder of its own and run it.
    - **Windows:** if SmartScreen stops it, choose *More info*, then *Run anyway*.
-   - **macOS:** right-click it and choose *Open*.
+   - **macOS:** download the `.zip` (`arm64` for Apple silicon, `x86_64` for Intel) and open *GalaxyCTR Builder*. The first time macOS stops it: in *System Settings*, *Privacy & Security*, choose *Open Anyway*.
    - **Linux:** run `chmod +x GalaxyCTR-Builder-linux-x86_64` first.
-3. Choose your disc image. The conversion takes a while.
-4. Copy the files to your 3DS: over Wi-Fi with an FTP app on the 3DS, or to the SD card in your computer.
-   You can also copy them later. The steps are then saved in `install_guide.txt`.
+3. The first time, a small window asks for your disc image and reads it once. Then the builder's
+   window opens. Choose *Start the build*. The conversion takes a while.
+4. Copy the files to your 3DS: over Wi-Fi with an FTP app on the 3DS (several files at once, 5 by
+   default), or to the SD card in your computer. You can also copy them later. The steps are then
+   saved in `install_guide.txt`.
 5. Install `cias/GalaxyCTR.cia` with FBI.
 
-Your saves are kept every time you run the builder.
+Your saves are kept every time you run the builder. To bring your Wii save, use *Convert a Wii
+save* in the builder's *Settings* ([details](docs/BUILDER.md#bringing-your-wii-save)).
 
 ## Japanese Version and Chinese Text
 
@@ -65,7 +67,8 @@ patch contains and how to apply it: [docs/LOCALIZATION.md](docs/LOCALIZATION.md)
 ## How to Update
 
 Run the builder again, then install the new CIA. Before it starts, the builder downloads the
-newest release by itself. Keep the `GalaxyCTR-Builder-files` folder next to the builder.
+newest release by itself. It keeps its files in `%APPDATA%\GalaxyCTR`. A builder from the first
+releases, without a window, replaces itself with the new one and opens it.
 If you chose to keep the game files, the update does not need the disc image and is much faster
 ([details](docs/BUILDER.md#your-settings)).
 
@@ -73,6 +76,17 @@ If you chose to keep the game files, the update does not need the disc image and
 
 Ask in the [Discord server](https://discord.gg/Fftp79uaJ7). To report a bug, read
 [CONTRIBUTING.md](docs/CONTRIBUTING.md) first: it says which files to send and where to find them.
+
+## Help Develop GalaxyCTR
+
+The development team is open to new contributors. You do not need to be a programmer: testing,
+research, graphics investigation, tools and documentation all help. AI tools are welcome, as long
+as you test your work on real hardware.
+
+1. Read the [Development Roadmap](docs/ROADMAP.md) for the current priorities.
+2. Read the [documentation](docs/README.md), in particular [DETAILS.md](docs/DETAILS.md).
+3. Apply in the [Discord server](https://discord.gg/Fftp79uaJ7)'s `#development-applications`
+   channel, following its guidelines post.
 
 ## Documentation
 
@@ -84,6 +98,8 @@ the port from source, and the design of the port.
 The port stands on the work of [SMGCommunity / Petari](https://github.com/SMGCommunity/Petari),
 devkitPro and many others, listed in [docs/CREDITS.md](docs/CREDITS.md). The port's own code is
 under the [MIT License](LICENSE). Petari's code keeps its CC0 licence
-([LICENSE-Petari](LICENSE-Petari)).
+([LICENSE-Petari](LICENSE-Petari)). The builder executables carry
+[pysar-core](https://github.com/Ogu-99/pysar_backend), which is GPL-3.0, so they are distributed
+under the GPL-3.0 ([licenses/](licenses/README.md)).
 
 Super Mario Galaxy is a trademark of Nintendo. This project is not affiliated with Nintendo.

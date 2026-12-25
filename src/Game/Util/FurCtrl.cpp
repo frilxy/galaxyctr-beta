@@ -22,6 +22,36 @@
 #ifdef __3DS__
 #include "Game/LiveActor/ActorLightCtrl.hpp"
 #include "NativeFur3DS.hpp"
+// The light loaded last (platform/3ds/gx/native.cpp): GX keeps the loaded light as state.
+const ActorLightInfo* rvlNativeLoadedLight();
+#include "Game/Util/CameraUtil.hpp"
+
+// ##############################################################################################
+// # Fur of near actors only                                                                    #
+// #                                                                                            #
+// # Fur is drawn as one shell per layer over the body, and in Honey Bee Kingdom the fur took    #
+// # about 1.6 ms of every drawn frame on core 0 (CIA 0.24.6 log, many bees). Only the fur of   #
+// # actors nearer the camera than kFurFar is drawn, like the volume shadows                    #
+// # (LiveActor/ShadowVolumeDrawer.cpp); far actors show their body without the shells          #
+// # (owner's choice, speed before far detail).                                                 #
+// ##############################################################################################
+namespace {
+    const f32 kFurFar = 4000.0f;
+
+    // The distance is taken to the fur shape's bounding sphere, not to the actor's origin: a
+    // large actor (the Queen Bee) is near the camera long before its origin is.
+    bool isNearForFur(const FurCtrl* pCtrl) {
+        const LiveActor* pActor = pCtrl->mActor;
+        f32 radius = 0.0f;
+        if (pCtrl->mModel != nullptr) {
+            const J3DShape* pShape = pCtrl->mModel->getModelData()->getShapeNodePointer(pCtrl->mShapeIndex);
+            const f32 scale = pActor->mScale.x > pActor->mScale.y ? (pActor->mScale.x > pActor->mScale.z ? pActor->mScale.x : pActor->mScale.z)
+                                                                  : (pActor->mScale.y > pActor->mScale.z ? pActor->mScale.y : pActor->mScale.z);
+            radius = pShape != nullptr ? pShape->mRadius * scale : 0.0f;
+        }
+        return MR::calcCameraDistanceZ(pActor->mPosition) - radius < kFurFar;
+    }
+}  // namespace
 #endif
 
 FurMulti* FurBank::check(J3DModelData* pModelData, u32 layer) {
@@ -44,7 +74,11 @@ void FurDrawManager::add(FurCtrl* pCtrl, u8 index) {
 void FurDrawManager::draw() const {
     for (u32 i = 0; i < mCounts[1]; i++) {
         if (!MR::isClipped(mFurCtrls[1][i]->mActor) && !MR::isDead(mFurCtrls[1][i]->mActor) && !MR::isHiddenModel(mFurCtrls[1][i]->mActor)) {
+#ifdef __3DS__
+            if (mFurCtrls[1][i]->mVisible == 1 && isNearForFur(mFurCtrls[1][i])) {
+#else
             if (mFurCtrls[1][i]->mVisible == 1) {
+#endif
                 mFurCtrls[1][i]->drawFur();
             }
         }
@@ -143,11 +177,11 @@ void FurCtrl::drawFur() {
     }
 
 #ifdef __3DS__
-    // Every layer model's shape as a native draw with the fur material (NativeFur3DS.hpp).
-    const ActorLightInfo* actorLight = nullptr;
-    if (ActorLightCtrl* pLightCtrl = MR::getLightCtrl(mActor)) {
-        actorLight = pLightCtrl->getActorLight();
-    }
+    // Every layer model's shape as a native draw with the fur material (NativeFur3DS.hpp), lit by
+    // the light loaded above, as the Wii's GX: the actor's, or the fur's own light type. Bee
+    // Mario's fur asks for the player's light (MR::initFurPlayer, type 0); with the fur actor's own
+    // light control instead, his collar was grey where the Wii's is white (owner, CIA 0.22.0).
+    const ActorLightInfo* actorLight = rvlNativeLoadedLight();
     for (s32 i = 0; i < mDrawer->mNumLayers; i++) {
         mDrawer->setupLayerMaterial(i);
         rvlNativeDrawFurLayer(mLayerModels[i], mShapeIndex, rvl3DSFurMaterial(), actorLight);

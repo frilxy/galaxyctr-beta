@@ -7,6 +7,7 @@ on Windows). Without --elf, the public beta's program is built first (build_rele
 --release-tag names the release the executable is built for (default "local"): the launcher
 compares it with GitHub's latest release. The executable lands in build/beta/dist/. Run it
 once per system (Windows, Linux, macOS): PyInstaller only builds for the system it runs on.
+On macOS, --app packs "GalaxyCTR Builder.app" into build/beta/dist-app/<system>/ instead (pack_app).
 
 What goes inside, and nothing else (no game data, see docs/DETAILS.md):
   launcher.py                  the program that starts: updates, then runs the builder
@@ -39,9 +40,27 @@ TOOLS = ("nodtool", "bannertool", "makerom")
 # the save icon with, the CIA's metadata and the port's version.
 SOURCE_FILES = (
     "tools/beta/galaxyctr_builder.py",
+    "tools/beta/builder_gui.py",
+    "tools/beta/builder_window.py",
+    "tools/beta/builder_assets.py",
+    "tools/beta/builder_sky.py",
+    "tools/beta/builder_layout.py",
+    "tools/beta/builder_game.py",
+    "tools/beta/builder_sounds.py",
+    "tools/beta/builder_firststart.py",
+    "tools/beta/builder_font.py",
+    "tools/beta/builder_music.py",
+    "tools/beta/builder_particles.py",
+    "tools/beta/builder_halo.py",
+    "tools/beta/builder_loading.py",
+    "tools/beta/builder_exeicon.py",
+    "tools/beta/builder_save.py",
+    "branding/title.png",
     "tools/3ds/convert_smg_files.py",
+    "tools/3ds/nw4c_audio.py",
     "tools/3ds/cia_showcase.rsf",
     "tools/3ds/builder/*.py",
+    "tools/3ds/native/*.py",  # the model readers builder_assets.py uses for the window's sky
     "platform/3ds/host/build_version.h",
 )
 
@@ -57,7 +76,7 @@ SOURCE_FILES = (
 # # in galaxyctr_builder.py. Tkinter (the converter's own window) is left out: the builder     #
 # # never opens it.                                                                            #
 # ##############################################################################################
-SCANNED = ("tools/beta/*.py", "tools/3ds/convert_smg_files.py", "tools/3ds/builder/*.py", "tools/3ds/native/*.py")
+SCANNED = ("tools/beta/*.py", "tools/3ds/convert_smg_files.py", "tools/3ds/nw4c_audio.py", "tools/3ds/builder/*.py", "tools/3ds/native/*.py")
 EXTRA_MODULES = (
     "argparse", "array", "base64", "bisect", "bz2", "collections", "concurrent.futures", "contextlib",
     "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "enum", "fnmatch",
@@ -135,6 +154,8 @@ def main():
     parser.add_argument("--elf", help="the port's program; by default the public beta's, built now")
     parser.add_argument("--tools", help="folder with this system's helper programs")
     parser.add_argument("--release-tag", default="local", help="the release this executable is built for")
+    parser.add_argument("--app", action="store_true",
+                        help="macOS: pack GalaxyCTR Builder.app instead of the one-file program (pack_app)")
     parser.add_argument("--elf-only", action="store_true",
                         help="only build the public beta's program, for a release (see .github/workflows/builder.yml)")
     args = parser.parse_args()
@@ -178,22 +199,117 @@ def main():
     elf = Path(args.elf).resolve() if args.elf else build_release_elf()
     added.append(f"{elf}{sep}payload")
 
-    command = [sys.executable, "-m", "PyInstaller", "--onefile", "--console", "--clean", "--noconfirm",
-               "--name", f"GalaxyCTR-Builder-{key}",
-               "--distpath", str(REPO / "build" / "beta" / "dist"),
-               "--workpath", str(REPO / "build" / "beta" / "pyinstaller"),
-               "--specpath", str(REPO / "build" / "beta")]
+    # The window (tools/beta/builder_window.py) needs Qt's core, drawing and widgets modules; the
+    # source files are packed as plain files, so PyInstaller is told about them. On Windows the
+    # program then starts without a terminal window (the builder opens one in terminal mode); on
+    # Linux and macOS it stays a terminal program, which shows the window too.
+    qt = []
+    try:
+        import PySide6  # noqa: F401 - only checked for
+        qt = ["--hidden-import", "PySide6.QtCore", "--hidden-import", "PySide6.QtGui",
+              "--hidden-import", "PySide6.QtWidgets", "--hidden-import", "PySide6.QtOpenGL",
+              "--hidden-import", "PySide6.QtOpenGLWidgets",  # these two: the game's sky (builder_sky.py)
+              "--hidden-import", "PySide6.QtMultimedia"]  # the game's music (builder_music.py)
+    except ImportError:
+        print("Note: PySide6 is not installed (pip install PySide6-Essentials): the builder will have no window.")
+    if qt:
+        # Qt Multimedia is in PySide6-Addons, not in PySide6-Essentials. Without it the builder has
+        # no music, and the v0.24.0 builders, packed without it, stopped on their title screen.
+        try:
+            import PySide6.QtMultimedia  # noqa: F401 - only checked for
+        except ImportError as error:
+            sys.exit(f"PySide6.QtMultimedia does not load ({error}): pip install PySide6-Addons (the same version "
+                     "as PySide6-Essentials), and on Linux the system libraries it names.")
+    if args.app:
+        return pack_app(added, qt, key)
+    terminal = "--windowed" if os.name == "nt" and qt else "--console"
+    spec = ["--onefile", terminal, "--name", f"GalaxyCTR-Builder-{key}",
+            "--specpath", str(REPO / "build" / "beta")]
+    build = ["--clean", "--noconfirm",
+             "--distpath", str(REPO / "build" / "beta" / "dist"),
+             "--workpath", str(REPO / "build" / "beta" / "pyinstaller")]
+    return pyinstaller(spec, build, added, qt)
+
+
+# ##############################################################################################
+# # The macOS app                                                                              #
+# #                                                                                            #
+# # A program downloaded on its own loses its permission to run, and macOS opens it in TextEdit. #
+# # So macOS users get "GalaxyCTR Builder.app" in a zip (the zip keeps the permission): opened   #
+# # with a double click like any app, after one "Open Anyway" the first time (the app is not    #
+# # signed by an Apple developer account). PyInstaller makes it as a folder program (--onedir), #
+# # the form an app bundle takes. The workflow signs it ad hoc as a whole and zips it            #
+# # (.github/workflows/builder.yml). The bare one-file program is still built and published: the #
+# # first builders replace themselves with it (galaxyctr_builder.replace_program).              #
+# ##############################################################################################
+APP_NAME = "GalaxyCTR Builder"
+
+
+def pack_app(added, qt, key):
+    if sys.platform != "darwin":
+        sys.exit("--app is for macOS only")
+    if not qt:
+        sys.exit("--app needs PySide6: an app without a window could not be used")
+    spec = ["--onedir", "--windowed", "--name", APP_NAME,
+            "--osx-bundle-identifier", "io.github.im-monee.galaxyctr-builder",
+            "--specpath", str(REPO / "build" / "beta" / "app-spec")]
+    build = ["--clean", "--noconfirm",
+             "--distpath", str(REPO / "build" / "beta" / "dist-app" / key),
+             "--workpath", str(REPO / "build" / "beta" / "pyinstaller-app")]
+    return pyinstaller(spec, build, added, qt)
+
+
+# ##############################################################################################
+# # Linux: the C++ library comes from the user's system                                          #
+# #                                                                                              #
+# # PyInstaller packs the runner's libstdc++ and libgcc_s (Ubuntu 22.04). The user's graphics    #
+# # driver is never packed: Mesa and its LLVM come from the user's system, and a newer Mesa      #
+# # needs a newer libstdc++ (Ubuntu 24.04's LLVM 20 asks for GLIBCXX_3.4.32, the packed one has  #
+# # 3.4.30). The older packed copy loads first, the driver does not load, and Qt stops with      #
+# # "Could not initialize GLX" (GitHub issue 7, Linux Mint 22, Mesa 25.2.8). The system's own    #
+# # copy is always at least as new: the program already needs the runner's glibc 2.35, and every #
+# # system with that glibc has a libstdc++ of GCC 12 or later.                                   #
+# ##############################################################################################
+SYSTEM_LIBRARIES = ("libstdc++.so", "libgcc_s.so")
+
+
+def pyinstaller(spec, build, added, qt):
+    """Runs PyInstaller with the modules and files every builder program carries."""
     for module in stdlib_imports():
-        command += ["--hidden-import", module]
+        spec += ["--hidden-import", module]
+    spec += qt
     try:
         import certifi  # noqa: F401 - only checked for: the launcher's HTTPS certificates on macOS
-        command += ["--hidden-import", "certifi", "--collect-data", "certifi"]
+        spec += ["--hidden-import", "certifi", "--collect-data", "certifi"]
     except ImportError:
         print("Note: certifi is not installed (pip install certifi); macOS builders need it for HTTPS.")
+    # pysar-core converts the sounds (tools/3ds/nw4c_audio.py): the library whole, its compiled
+    # parts and their companions, and zstandard, which it uses. Its playback (sounddevice and the
+    # PortAudio library) is never used by the builder and stays out. licenses/README.md: GPL-3.0.
+    try:
+        import pysar_core  # noqa: F401 - only checked for
+    except ImportError:
+        sys.exit("pysar-core is not installed (pip install pysar-core==0.1.0b1): the builder converts the sounds with it.")
+    spec += ["--collect-all", "pysar_core", "--collect-all", "zstandard", "--exclude-module", "sounddevice"]
     for item in added:
-        command += ["--add-data", item]
-    command.append(str(REPO / "tools" / "beta" / "launcher.py"))
-    return subprocess.call(command)
+        spec += ["--add-data", item]
+    script = str(REPO / "tools" / "beta" / "launcher.py")
+    if not sys.platform.startswith("linux"):
+        return subprocess.call([sys.executable, "-m", "PyInstaller", *spec, *build, script])
+    # On Linux the spec file is written first and the system libraries are taken out of it.
+    error = subprocess.call([sys.executable, "-m", "PyInstaller.utils.cliutils.makespec", *spec, script])
+    if error:
+        return error
+    folder = Path(spec[spec.index("--specpath") + 1])
+    spec_file = folder / f"{spec[spec.index('--name') + 1]}.spec"
+    text = spec_file.read_text(encoding="utf-8")
+    if "\npyz = PYZ(" not in text:
+        sys.exit(f"{spec_file}: no 'pyz = PYZ(' line to put the library filter before")
+    text = text.replace("\npyz = PYZ(", "\n# build_builder.py: the system's own C++ library (SYSTEM_LIBRARIES)\n"
+                        f"a.binaries = [b for b in a.binaries if not os.path.basename(b[0]).startswith({SYSTEM_LIBRARIES!r})]"
+                        "\npyz = PYZ(", 1)
+    spec_file.write_text("import os\n" + text, encoding="utf-8")
+    return subprocess.call([sys.executable, "-m", "PyInstaller", *build, str(spec_file)])
 
 
 if __name__ == "__main__":

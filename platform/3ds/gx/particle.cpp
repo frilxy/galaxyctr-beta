@@ -11,6 +11,7 @@
 // ##############################################################################################
 #include "JPADraw3DS.hpp"
 #include "Game/Util/DirectDraw.hpp"
+#include "Game/Util/ScreenUtil.hpp"
 #include "JSystem/JParticle/JPAResourceManager.hpp"
 #include "gx_state.h"
 #include "host.h"
@@ -40,6 +41,7 @@ namespace {
     bool sSecond;
     bool sIndirect;
     f32 sIndirectRows[2];  // the matrix rows' sums times 2^exponent: the texels per unit of the value
+    f32 sIndirectMtx[6];   // the matrix times 2^exponent, as GX applies it to (S, T, U) (rippleBatch)
     u32 sTexGen = JPA3DS::TEXGEN_IDENTITY;
     Mtx sTexMtx;
     Mtx sPosMtx;
@@ -78,6 +80,22 @@ namespace {
     u16 sBatchIndices[kBatchIndices];
     u32 sBatchCount, sBatchIndexCount;
     u32 sStatBatches, sStatQuads, sStatCulled;  // for the periodic log (takeStats)
+    // CPU time for the periodic log (logFlushReasons): the whole particle draws (beginDraw to their
+    // last flush), the GX vertices made from display lists and immediate vertices, and the batches
+    // drawn. The rest of the whole is the JPA draw code itself.
+    u64 sTicksWhole, sTicksVertices, sTicksBatches, sSessionStart, sSessionEnd;
+    // The batches' time split (drawBatchFor): this file's part up to the first hand-off to
+    // TDDraw (sHandoffTick, markHandoff), hostGfxDraw's part and of it the recording for the
+    // render worker. The rest is TDDraw's own (texture lookups, coordinates, direct state). Also
+    // the host draws the batches made and the batches drawn as a rippled grid.
+    u64 sTicksSetup, sTicksHost, sTicksRecord, sHandoffTick;
+    u32 sStatHostDraws, sStatRippled;
+
+    void markHandoff() {
+        if (sHandoffTick == 0) {
+            sHandoffTick = hostGetTick();
+        }
+    }
     // The blending, depth and alpha test the direct state has (setShapeState, setAlphaCompare),
     // valid from beginDraw.
     bool sShapeStateKnown, sAlphaKnown;
@@ -101,6 +119,230 @@ namespace {
             }
         }
         return false;
+    }
+
+    // ##############################################################################################
+    // # Indirect textures by a grid                                                                #
+    // #                                                                                            #
+    // # GX moves each pixel's texture coordinate 0 by the value of the indirect texture; the PICA  #
+    // # cannot read one texture by another. A particle's quad becomes a grid of kRippleCells x     #
+    // # kRippleCells cells instead: at each grid point the CPU reads the indirect texture (a       #
+    // # particle texture as the file has it, in GX's tiles) and moves coordinate 0 as GX would,    #
+    // # and the GPU interpolates between the points. The launch stars' ripple                       #
+    // # (SuperSpinDriverShootLightInd00: the screen capture moved by up to 32 texels by            #
+    // # mr_ind_ripple00) showed nothing with the mean displacement, nor would the blend of two     #
+    // # samples, at most 3 texels apart (a tester, Nov 2026). Past kRippleBudget grid vertices in  #
+    // # a frame, batches keep the blend of two samples or the mean (drawBatch).                    #
+    // ##############################################################################################
+    // A quad small on screen gets fewer cells (rippleCells): a launch star far away does not
+    // need 289 points, and more stars fit in the budget. The last kRippleReserve points are
+    // left to batches that move the screen capture, so with three launch stars in view the
+    // ripple of a launch still shows (offline renders against the Wii's, Dec 2026).
+    const u32 kRippleCells = 16;  // mr_ind_ripple00 has about 5 rings across: 3 points a ring
+    const u32 kRippleMinCells = 4;
+    const f32 kRippleCellPixels = 6.0f;  // 16 cells at 128 pixels matched the Wii, 8 did not
+    const u32 kRipplePoints = (kRippleCells + 1) * (kRippleCells + 1);
+    const u32 kRippleIndices = kRippleCells * kRippleCells * 6;
+    const u32 kRippleBudget = 6144;  // grid vertices a frame (21 quads; the transient vertices are 24576)
+    const u32 kRippleReserve = 4 * kRipplePoints;  // the launch ripple's 4 quads at most
+    HostGfxVertex sRippleVertices[kRipplePoints];
+    TVec2f sRippleUv0[kRipplePoints], sRippleUv1[kRipplePoints];
+    u16 sRippleIndices[kRippleIndices];
+    u32 sRippleCount, sRippleIndexCount;
+    unsigned long sRippleFrame;
+    u32 sRippleUsed;
+
+    // The formats GX reads here as the file has them: intensity, intensity and alpha.
+    bool isRippleFormat(const ResTIMG* timg) {
+        return timg != nullptr && timg->mWidth != 0 && timg->mHeight != 0 && timg->mImageDataOffset != 0 &&
+               (timg->mFormat == GX_TF_I4 || timg->mFormat == GX_TF_I8 || timg->mFormat == GX_TF_IA4 || timg->mFormat == GX_TF_IA8);
+    }
+
+    // A texel coordinate inside the texture by its wrap mode.
+    s32 wrapTexel(s32 x, s32 size, u8 mode) {
+        if (mode == GX_REPEAT) {
+            return ((x % size) + size) % size;
+        }
+        if (mode == GX_MIRROR) {
+            const s32 m = ((x % (2 * size)) + 2 * size) % (2 * size);
+            return m < size ? m : 2 * size - 1 - m;
+        }
+        return x < 0 ? 0 : x >= size ? size - 1 : x;
+    }
+
+    // A texel's alpha and intensity from GX's tiles: I4 in 8x8 blocks, I8 and IA4 in 8x4, IA8 in
+    // 4x4 (alpha byte first); the I formats have their intensity as alpha too.
+    void readTexel(const ResTIMG* timg, const u8* image, s32 x, s32 y, f32& a, f32& i) {
+        const u32 width = timg->mWidth;
+        u32 offset;
+        switch (timg->mFormat) {
+        case GX_TF_I4:
+            offset = ((y / 8) * ((width + 7) / 8) + x / 8) * 32 + (y % 8) * 4 + (x % 8) / 2;
+            a = i = static_cast< f32 >(((x & 1) != 0 ? image[offset] & 0xF : image[offset] >> 4) * 17);
+            break;
+        case GX_TF_I8:
+            offset = ((y / 4) * ((width + 7) / 8) + x / 8) * 32 + (y % 4) * 8 + x % 8;
+            a = i = static_cast< f32 >(image[offset]);
+            break;
+        case GX_TF_IA4:
+            offset = ((y / 4) * ((width + 7) / 8) + x / 8) * 32 + (y % 4) * 8 + x % 8;
+            a = static_cast< f32 >((image[offset] >> 4) * 17);
+            i = static_cast< f32 >((image[offset] & 0xF) * 17);
+            break;
+        default:  // GX_TF_IA8
+            offset = ((y / 4) * ((width + 3) / 4) + x / 4) * 32 + ((y % 4) * 4 + x % 4) * 2;
+            a = static_cast< f32 >(image[offset]);
+            i = static_cast< f32 >(image[offset + 1]);
+            break;
+        }
+    }
+
+    // Coordinate 0 moved as GX moves it: the indirect texture read at coordinate 1 (bilinear), its
+    // (S, T, U) as GX_ITF_8 takes them (alpha, blue, green: alpha, intensity, intensity) less 128
+    // (GX_ITB_STU), through the matrix, in texels of texture 0 (JPAResource::setPTev).
+    TVec2f rippled(const TVec2f& uv0, const TVec2f& uv1, const ResTIMG* indirect, f32 width, f32 height) {
+        const u8* image = reinterpret_cast< const u8* >(indirect) + indirect->mImageDataOffset;
+        const s32 w = indirect->mWidth, h = indirect->mHeight;
+        const f32 fx = uv1.x * w - 0.5f, fy = uv1.y * h - 0.5f;
+        const f32 x0f = floorf(fx), y0f = floorf(fy);
+        const f32 ax = fx - x0f, ay = fy - y0f;
+        const s32 x0 = static_cast< s32 >(x0f), y0 = static_cast< s32 >(y0f);
+        f32 a = 0.0f, i = 0.0f;
+        for (u32 k = 0; k < 4; k++) {
+            const s32 x = wrapTexel(x0 + static_cast< s32 >(k & 1), w, indirect->mWrapS);
+            const s32 y = wrapTexel(y0 + static_cast< s32 >(k >> 1), h, indirect->mWrapT);
+            const f32 weight = ((k & 1) != 0 ? ax : 1.0f - ax) * ((k >> 1) != 0 ? ay : 1.0f - ay);
+            f32 ta, ti;
+            readTexel(indirect, image, x, y, ta, ti);
+            a += weight * ta;
+            i += weight * ti;
+        }
+        const f32 s = a - 128.0f, t = i - 128.0f;
+        const f32 ds = sIndirectMtx[0] * s + (sIndirectMtx[1] + sIndirectMtx[2]) * t;
+        const f32 dt = sIndirectMtx[3] * s + (sIndirectMtx[4] + sIndirectMtx[5]) * t;
+        return TVec2f(uv0.x + ds / width, uv0.y + dt / height);
+    }
+
+    // The cells a side of the grid of the quad a, b, c, d (clip space): about one a
+    // kRippleCellPixels on screen, from kRippleMinCells to kRippleCells. The 200 pixels a unit
+    // are the top screen's longer half side, more cells than needed along the shorter one.
+    u32 rippleCells(const HostGfxVertex* c) {
+        f32 sx[4], sy[4];
+        for (u32 k = 0; k < 4; k++) {
+            if (c[k].w <= 0.0f) {
+                return kRippleCells;
+            }
+            sx[k] = c[k].x / c[k].w;
+            sy[k] = c[k].y / c[k].w;
+        }
+        f32 longest = 0.0f;
+        for (u32 k = 0; k < 4; k++) {
+            const f32 dx = sx[(k + 1) & 3] - sx[k], dy = sy[(k + 1) & 3] - sy[k];
+            const f32 side = 200.0f * sqrtf(dx * dx + dy * dy);
+            longest = side > longest ? side : longest;
+        }
+        const f32 cells = ceilf(longest / kRippleCellPixels);
+        if (cells >= kRippleCells) {
+            return kRippleCells;
+        }
+        return cells <= kRippleMinCells ? kRippleMinCells : static_cast< u32 >(cells);
+    }
+
+    // Whether this batch's quads and triangles fit in this frame's grid vertices; counts them.
+    // Only a batch that moves the screen capture (priority) may use the reserve.
+    bool takeRippleBudget(u32 indexCount, bool priority) {
+        const unsigned long frame = hostGfxFrameId();
+        if (frame != sRippleFrame) {
+            sRippleFrame = frame;
+            sRippleUsed = 0;
+        }
+        u32 needed = 0;
+        for (u32 i = 0; i < indexCount;) {
+            const u16* q = &sBatchIndices[i];
+            if (i + 6 <= indexCount && q[1] == q[0] + 1 && q[2] == q[0] + 2 && q[3] == q[0] && q[4] == q[0] + 2 && q[5] == q[0] + 3) {
+                const u32 cells = rippleCells(&sBatchVertices[q[0]]);
+                needed += (cells + 1) * (cells + 1);
+                i += 6;
+            } else {
+                needed += 3;
+                i += 3;
+            }
+        }
+        if (sRippleUsed + needed > (priority ? kRippleBudget : kRippleBudget - kRippleReserve)) {
+            return false;
+        }
+        sRippleUsed += needed;
+        return true;
+    }
+
+    // The batch drawn with coordinate 0 moved per grid point: each quad (two triangles a, b, c
+    // and a, c, d: quad()) as a grid, any other triangle by its corners.
+    void drawRippledBatch(u32 indexCount, const ResTIMG* indirect, JUTTexture* texture, JUTTexture* second, u32 constant, const HostGfxStage* stages,
+                          u32 stageCount, u8 bufferAlpha) {
+        const f32 width = static_cast< f32 >(texture->getWidth()), height = static_cast< f32 >(texture->getHeight());
+        sRippleCount = sRippleIndexCount = 0;
+        const auto flush = [&]() {
+            if (sRippleIndexCount != 0) {
+                markHandoff();
+                TDDraw::drawParticleTriangles(sRippleVertices, sRippleUv0, second != nullptr ? sRippleUv1 : nullptr, sRippleCount, sRippleIndices,
+                                              sRippleIndexCount, texture, second, constant, stages, stageCount, bufferAlpha);
+            }
+            sRippleCount = sRippleIndexCount = 0;
+        };
+        for (u32 i = 0; i < indexCount;) {
+            const u16* q = &sBatchIndices[i];
+            if (i + 6 <= indexCount && q[1] == q[0] + 1 && q[2] == q[0] + 2 && q[3] == q[0] && q[4] == q[0] + 2 && q[5] == q[0] + 3) {
+                flush();
+                const HostGfxVertex* c = &sBatchVertices[q[0]];
+                const TVec2f* c0 = &sBatchUv0[q[0]];
+                const TVec2f* c1 = &sBatchUv1[q[0]];
+                const u32 cells = rippleCells(c);
+                for (u32 row = 0; row <= cells; row++) {
+                    const f32 v = static_cast< f32 >(row) / cells;
+                    for (u32 col = 0; col <= cells; col++) {
+                        const f32 u = static_cast< f32 >(col) / cells;
+                        // Weights of a, b, c, d: a to b along u, d to c along u, then a-b to d-c along v.
+                        const f32 wa = (1.0f - u) * (1.0f - v), wb = u * (1.0f - v), wc = u * v, wd = (1.0f - u) * v;
+                        HostGfxVertex& out = sRippleVertices[sRippleCount];
+                        out = c[0];
+                        out.x = wa * c[0].x + wb * c[1].x + wc * c[2].x + wd * c[3].x;
+                        out.y = wa * c[0].y + wb * c[1].y + wc * c[2].y + wd * c[3].y;
+                        out.z = wa * c[0].z + wb * c[1].z + wc * c[2].z + wd * c[3].z;
+                        out.w = wa * c[0].w + wb * c[1].w + wc * c[2].w + wd * c[3].w;
+                        const TVec2f uv0(wa * c0[0].x + wb * c0[1].x + wc * c0[2].x + wd * c0[3].x, wa * c0[0].y + wb * c0[1].y + wc * c0[2].y + wd * c0[3].y);
+                        const TVec2f uv1(wa * c1[0].x + wb * c1[1].x + wc * c1[2].x + wd * c1[3].x, wa * c1[0].y + wb * c1[1].y + wc * c1[2].y + wd * c1[3].y);
+                        sRippleUv1[sRippleCount] = uv1;
+                        sRippleUv0[sRippleCount] = rippled(uv0, uv1, indirect, width, height);
+                        sRippleCount++;
+                    }
+                }
+                for (u32 row = 0; row < cells; row++) {
+                    for (u32 col = 0; col < cells; col++) {
+                        const u16 p = static_cast< u16 >(row * (cells + 1) + col);
+                        const u16 below = static_cast< u16 >(p + cells + 1);
+                        const u16 cell[6] = {p, static_cast< u16 >(p + 1), static_cast< u16 >(below + 1), p, static_cast< u16 >(below + 1), below};
+                        for (u32 k = 0; k < 6; k++) {
+                            sRippleIndices[sRippleIndexCount++] = cell[k];
+                        }
+                    }
+                }
+                flush();
+                i += 6;
+            } else {
+                if (sRippleCount + 3 > kRipplePoints || sRippleIndexCount + 3 > kRippleIndices) {
+                    flush();
+                }
+                for (u32 k = 0; k < 3; k++) {
+                    const u16 index = q[k];
+                    sRippleVertices[sRippleCount] = sBatchVertices[index];
+                    sRippleUv1[sRippleCount] = sBatchUv1[index];
+                    sRippleUv0[sRippleCount] = rippled(sBatchUv0[index], sBatchUv1[index], indirect, width, height);
+                    sRippleIndices[sRippleIndexCount++] = static_cast< u16 >(sRippleCount++);
+                }
+                i += 3;
+            }
+        }
+        flush();
     }
 
     // ##############################################################################################
@@ -141,6 +383,17 @@ namespace {
         // second texture or the alpha range's stages, no units or stages left: the displacement of
         // the middle of the values.
         JUTTexture* distortion = sIndirect && texture != nullptr && texture->getWidth() != 0 && texture->getHeight() != 0 ? sBatchTextures[2] : nullptr;
+        // The grid of moved coordinates when the indirect texture can be read here and the frame
+        // has grid vertices left (drawRippledBatch); else the blend or the mean below.
+        const ResTIMG* screen = MR::getScreenResTIMG();
+        const bool capture = texture != nullptr && texture->getTexInfo() == screen;
+        const ResTIMG* rippleTexture = distortion != nullptr && isRippleFormat(distortion->getTexInfo()) && readsSource(*table[0], 0x03) &&
+                                               takeRippleBudget(indexCount, capture)
+                                           ? distortion->getTexInfo()
+                                           : nullptr;
+        if (rippleTexture != nullptr) {
+            distortion = nullptr;
+        }
         RvlDistortion plan = {};
         if (distortion != nullptr && distortion->getTexInfo() != nullptr) {
             rvlDistortionPlan(distortion->getTexInfo(), sIndirectRows[0], sIndirectRows[1], texture->getWidth(), texture->getHeight(), 0, 2, 0, plan);
@@ -172,6 +425,7 @@ namespace {
                 distorted[2].alphaSrc[k] = distorted[2].alphaSrc[k] == 3 ? 0x0F : distorted[2].alphaSrc[k];
             }
             const f32 halfStep[2] = {0.5f * plan.step[0], 0.5f * plan.step[1]};
+            markHandoff();
             TDDraw::drawParticleDistortedTriangles(sBatchVertices, sBatchUv0, sBatchUv1, count, sBatchIndices, indexCount, texture, distortion,
                                                    plan.mean, halfStep, constant, distorted, 3);
             return;
@@ -203,6 +457,12 @@ namespace {
             constant = (constant & 0xFFFFFF00u) | sAlphaHigh;
             stageCount += 4;
         }
+        if (rippleTexture != nullptr) {
+            sStatRippled++;
+            drawRippledBatch(indexCount, rippleTexture, texture, second, constant, stages, stageCount, bufferAlpha);
+            return;
+        }
+        markHandoff();
         TDDraw::drawParticleTriangles(sBatchVertices, sBatchUv0, second != nullptr ? sBatchUv1 : nullptr, count, sBatchIndices, indexCount, texture,
                                       second, constant, stages, stageCount, bufferAlpha);
     }
@@ -216,8 +476,20 @@ namespace {
     void drawBatchFor(u32 reason) {
         if (sBatchCount != 0) {
             sFlushReasons[reason]++;
+            unsigned long calls0, calls1;
+            unsigned long long host0, host1, record0, record1;
+            hostGfxDirectTotals(&calls0, &host0, &record0);
+            sHandoffTick = 0;
+            const u64 start = hostGetTick();
+            drawBatch();
+            const u64 now = hostGetTick();
+            sTicksBatches += now - start;
+            sTicksSetup += (sHandoffTick != 0 ? sHandoffTick : now) - start;
+            hostGfxDirectTotals(&calls1, &host1, &record1);
+            sTicksHost += host1 - host0;
+            sTicksRecord += record1 - record0;
+            sStatHostDraws += calls1 - calls0;
         }
-        drawBatch();
     }
 
     // Room for vertices and indices in the batch, with the textures loaded now.
@@ -257,7 +529,6 @@ namespace {
     // The triangles (a, b, c) and (a, c, d). Beyond one side of the screen, all four corners beyond
     // the same side, the GPU would draw nothing of it.
     void quad(const Vertex* v) {
-        prepareBatch(4, 6);
         const u32 color = packColor(sPrm);
         HostGfxVertex clip[4];
         u32 outside = 15;
@@ -270,6 +541,7 @@ namespace {
             sStatCulled++;
             return;
         }
+        prepareBatch(4, 6);  // after the test: a dropped quad does not end the batch
         sStatQuads++;
         const u16 first = static_cast< u16 >(sBatchCount);
         for (u32 i = 0; i < 4; i++) {
@@ -492,6 +764,9 @@ namespace JPA3DS {
         drawBatchFor(FLUSH_INDIRECT);
         sIndirectRows[0] = ldexpf(pMatrix[0] + pMatrix[1] + pMatrix[2], exponent);
         sIndirectRows[1] = ldexpf(pMatrix[3] + pMatrix[4] + pMatrix[5], exponent);
+        for (u32 i = 0; i < 6; i++) {
+            sIndirectMtx[i] = ldexpf(pMatrix[i], exponent);
+        }
     }
 
     void setTexGen(u32 mode) {
@@ -552,8 +827,13 @@ namespace JPA3DS {
         TDDraw::setDirectAlphaTest(sFunc, sRef);
     }
 
+    void takeSides();  // "A display list's quad wholly off screen"
+
     void beginDraw() {
         sShapeStateKnown = sAlphaKnown = false;
+        takeSides();
+        sTicksWhole += sSessionEnd - sSessionStart;
+        sSessionStart = sSessionEnd = hostGetTick();
     }
 
     void setShapeState(u8 equation, u8 source, u8 destination, bool zEnable, u8 zTest, bool zUpdate) {
@@ -582,6 +862,20 @@ namespace JPA3DS {
                 static_cast< unsigned long >(sFlushReasons[FLUSH_MODES]), static_cast< unsigned long >(sFlushReasons[FLUSH_ALPHA]),
                 static_cast< unsigned long >(sFlushReasons[FLUSH_SHAPE]), static_cast< unsigned long >(sFlushReasons[FLUSH_END]));
         memset(sFlushReasons, 0, sizeof(sFlushReasons));
+        sTicksWhole += sSessionEnd - sSessionStart;
+        sSessionStart = sSessionEnd;
+        const u64 ms = hostGetTickFrequency() / 1000;
+        hostLog("Particle draw CPU ms: whole %lu, vertices %lu, batches %lu, JPA code %lu\n", static_cast< unsigned long >(sTicksWhole / ms),
+                static_cast< unsigned long >(sTicksVertices / ms), static_cast< unsigned long >(sTicksBatches / ms),
+                static_cast< unsigned long >((sTicksWhole - sTicksVertices - sTicksBatches) / ms));
+        const u64 texDraw = sTicksBatches - sTicksSetup - sTicksHost;
+        hostLog("Particle batch CPU ms: setup %lu, TDDraw %lu, host clip and copy %lu, host record %lu; host draws %lu, rippled batches %lu\n",
+                static_cast< unsigned long >(sTicksSetup / ms), static_cast< unsigned long >(texDraw / ms),
+                static_cast< unsigned long >((sTicksHost - sTicksRecord) / ms), static_cast< unsigned long >(sTicksRecord / ms),
+                static_cast< unsigned long >(sStatHostDraws), static_cast< unsigned long >(sStatRippled));
+        sTicksWhole = sTicksVertices = sTicksBatches = 0;
+        sTicksSetup = sTicksHost = sTicksRecord = 0;
+        sStatHostDraws = sStatRippled = 0;
     }
 
     void setPointSize(f32 sixths) {
@@ -599,16 +893,82 @@ namespace JPA3DS {
     // # vertex and end take the vertices the JPA code sends one by one, as GXBegin, GXPosition and #
     // # GXEnd would.                                                                               #
     // ##############################################################################################
+    // ##############################################################################################
+    // # A display list's quad wholly off screen                                                    #
+    // #                                                                                            #
+    // # A billboard's display list makes one quad around the position matrix's origin. When the    #
+    // # sphere holding its corners lies beyond one side of the screen, all four corners are beyond #
+    // # that side, so quad would drop it: the list is skipped before its vertices are made. The    #
+    // # sides are the clip-space planes w - x, w + x, w - y and w + y as functions of the          #
+    // # view-space position, taken from the projection once per particle draw (beginDraw). The     #
+    // # title screen made about 2500 such quads a drawn frame (log of CIA 0.25.8).                 #
+    // ##############################################################################################
+    // The four sides: view-space coefficients x, y, z, the constant, and the length of (x, y, z).
+    f32 sSides[4][5];
+
+    void takeSides() {
+        HostGfxVertex o, e[3];
+        const TVec3f origin(0.0f, 0.0f, 0.0f), axes[3] = {TVec3f(1.0f, 0.0f, 0.0f), TVec3f(0.0f, 1.0f, 0.0f), TVec3f(0.0f, 0.0f, 1.0f)};
+        TDDraw::particleVertexToClip(origin, o, 0);
+        for (u32 k = 0; k < 3; k++) {
+            TDDraw::particleVertexToClip(axes[k], e[k], 0);
+        }
+        for (u32 p = 0; p < 4; p++) {
+            const f32 sign = (p & 1) ? 1.0f : -1.0f;  // w - x, w + x, w - y, w + y
+            f32 length = 0.0f;
+            for (u32 k = 0; k < 3; k++) {
+                const f32 dw = e[k].w - o.w, dc = p < 2 ? e[k].x - o.x : e[k].y - o.y;
+                sSides[p][k] = dw + sign * dc;
+                length += sSides[p][k] * sSides[p][k];
+            }
+            sSides[p][3] = o.w + sign * (p < 2 ? o.x : o.y);
+            sSides[p][4] = sqrtf(length);
+        }
+    }
+
+    // Whether a sphere around (x, y, z) in view space lies wholly beyond one side.
+    bool sphereOffScreen(f32 x, f32 y, f32 z, f32 radius) {
+        for (u32 p = 0; p < 4; p++) {
+            const f32* s = sSides[p];
+            if (s[0] * x + s[1] * y + s[2] * z + s[3] < -radius * s[4]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void callDisplayList(const u8* pList) {
         if (sPositions == nullptr || sTexCoords == nullptr) {
             return;
         }
         // GX_QUADS (0x80, vertex format 0), a big-endian vertex count, then per vertex the
         // position and coordinate indices (GX_INDEX8: GX_S8 positions, GX_S8 coordinates).
+        const u64 start = hostGetTick();
+        const u64 batches = sTicksBatches;
+        // How far the matrix stretches a position at most (the 3x3 part's Frobenius norm).
+        f32 stretch = 0.0f;
+        for (u32 r = 0; r < 3; r++) {
+            stretch += sPosMtx[r][0] * sPosMtx[r][0] + sPosMtx[r][1] * sPosMtx[r][1] + sPosMtx[r][2] * sPosMtx[r][2];
+        }
+        stretch = sqrtf(stretch);
         u32 i = 0;
         while (i + 3 <= 32 && pList[i] == 0x80) {
             const u32 count = (static_cast< u32 >(pList[i + 1]) << 8) | pList[i + 2];
             i += 3;
+            // Wholly off screen ("A display list's quad wholly off screen"): skipped, counted as
+            // quad counts its own.
+            s32 farthest = 0;
+            u32 last = i;
+            for (u32 k = 0; k < count && last + 2 <= 32; k++, last += 2) {
+                const s8* p = reinterpret_cast< const s8* >(sPositions + pList[last] * 3);
+                const s32 square = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                farthest = square > farthest ? square : farthest;
+            }
+            if (count % 4 == 0 && sphereOffScreen(sPosMtx[0][3], sPosMtx[1][3], sPosMtx[2][3], sqrtf(static_cast< f32 >(farthest)) * stretch)) {
+                sStatCulled += count / 4;
+                i = last;
+                continue;
+            }
             begin(GX_QUADS);
             for (u32 k = 0; k < count && i + 2 <= 32; k++, i += 2) {
                 const s8* p = reinterpret_cast< const s8* >(sPositions + pList[i] * 3);
@@ -617,6 +977,8 @@ namespace JPA3DS {
             }
             end();
         }
+        // A batch drawn in between counts as batches only.
+        sTicksVertices += hostGetTick() - start - (sTicksBatches - batches);
     }
 
     void begin(GXPrimitive primitive) {
@@ -636,5 +998,6 @@ namespace JPA3DS {
 
     void flush() {
         drawBatchFor(FLUSH_END);
+        sSessionEnd = hostGetTick();
     }
 }  // namespace JPA3DS

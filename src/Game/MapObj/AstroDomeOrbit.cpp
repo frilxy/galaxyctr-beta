@@ -124,7 +124,9 @@ void AstroDomeOrbit::initDraw(const Color8& rColor) const {
     TPos3f rotateMtx;
     SphereSelectorFunction::calcHandledRotateMtx(mRotation, &rotateMtx);
     TDDraw::setModelMtxDirect(rotateMtx.toMtxPtr());
-    ::sDirectColor = rColor;
+    // As 0xRRGGBBAA for DirectDraw. Color8's u32 has its bytes reversed on the 3DS.
+    ::sDirectColor =
+        (static_cast< u32 >(rColor.r) << 24) | (rColor.g << 16) | (rColor.b << 8) | rColor.a;
 #else
     GXSetVtxAttrFmt(GX_VTXFMT0, GX_VA_POS, GX_POS_XYZ, GX_F32, 0);
     GXClearVtxDesc();
