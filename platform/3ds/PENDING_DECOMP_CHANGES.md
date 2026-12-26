@@ -11,6 +11,12 @@ Changes the 3DS port needs in `src/`, `include/` or `libs/`. They live only on t
   path handles 2-byte-aligned Japanese message text; the old condition allowed that text
   to reach an unaligned ARM11 word load. The non-3DS condition is unchanged.
 
+- **Unaligned audio and heap copies on 3DS**: `JASCalc.cpp` `bcopy` uses its
+  word-copy fast path only when both buffers are 4-byte aligned; the existing prefix
+  path handles equal non-zero alignments. `JKRHeap.cpp` `copyMemory` uses the C library
+  `memcpy` on 3DS because the Wii word loop compiles to alignment-sensitive `ldm/stm`;
+  its non-3DS implementation is unchanged.
+
 - **Mii heads on 3DS**: `MiiFacePartsHolder::drawExtra()` skips the Wii RFL GX material setup
   and draws each head through `RFLDrawOpa`. The 3DS implementation reads the system
   `CFL_Res.dat` component archive through the host FS bridge and submits the real face, hair,

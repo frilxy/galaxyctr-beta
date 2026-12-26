@@ -70,7 +70,13 @@ void JASCalc::bcopy(const void* src, void* dest, u32 size) {
 
     u8 endbitsSrc = (reinterpret_cast< u32 >(bsrc) & 0x03);
     u8 enbitsDst = (reinterpret_cast< u32 >(bdest) & 0x03);
+#ifdef __3DS__
+    // ARM11 faults on unaligned word loads. Use the aligned fast copy only when
+    // both buffers are 4-byte aligned; the other branch aligns before word copies.
+    if (endbitsSrc == 0 && enbitsDst == 0 && (size & 0x0f) == 0) {
+#else
     if ((endbitsSrc) == (enbitsDst) && (size & 0x0f) == 0) {
+#endif
         bcopyfast(src, dest, size);
     } else if ((endbitsSrc == enbitsDst) && (size >= 16)) {
         if (endbitsSrc != 0) {

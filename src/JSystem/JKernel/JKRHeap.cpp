@@ -1,6 +1,9 @@
 #include "JSystem/JKernel/JKRHeap.hpp"
 #include "JSystem/JUtility/JUTException.hpp"
 #include <revolution/os/OSBootInfo.h>
+#ifdef __3DS__
+#include <string.h>
+#endif
 
 JKRHeap* JKRHeap::sSystemHeap;
 JKRHeap* JKRHeap::sCurrentHeap;
@@ -268,6 +271,9 @@ void JKRHeap::dispose() {
 }
 
 void JKRHeap::copyMemory(void* pDst, void* pSrc, u32 size) {
+#ifdef __3DS__
+    memcpy(pDst, pSrc, size);
+#else
     u32 count = (size + 3) / 4;
     u32* dst_32 = (u32*)pDst;
     u32* src_32 = (u32*)pSrc;
@@ -278,6 +284,7 @@ void JKRHeap::copyMemory(void* pDst, void* pSrc, u32 size) {
         src_32++;
         count--;
     }
+#endif
 }
 
 void JKRDefaultMemoryErrorRoutine(void* pHeap, u32 size, int alignment) {
