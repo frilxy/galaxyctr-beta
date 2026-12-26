@@ -105,7 +105,13 @@ void MR::copyMemory(void* pDst, const void* pSrc, u32 size) {
     u32 srcAlignment = reinterpret_cast< u32 >(pSrc) & 3;
     u32 dstAlignment = reinterpret_cast< u32 >(pDst) & 3;
 
+#ifdef __3DS__
+    // ARM11 faults on unaligned word loads. The word loop needs both buffers 4-byte
+    // aligned; the matching-alignment byte-prefix loop below handles 2-byte message text.
+    if (srcAlignment == 0 && dstAlignment == 0 && (size & 0xF) == 0) {
+#else
     if (srcAlignment == dstAlignment && (size & 0xF) == 0) {
+#endif
         const u32* pSrcWords = reinterpret_cast< const u32* >(pSrcBytes);
         u32* pDstWords = reinterpret_cast< u32* >(pDstBytes);
 

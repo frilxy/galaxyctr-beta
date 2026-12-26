@@ -6,6 +6,11 @@ Changes the 3DS port needs in `src/`, `include/` or `libs/`. They live only on t
 
 ## Pending
 
+- **Unaligned message copies on 3DS**: `MemoryUtil.cpp` `copyMemory` limits its 16-byte
+  word-copy path to buffers that are both 4-byte aligned. The matching-alignment prefix
+  path handles 2-byte-aligned Japanese message text; the old condition allowed that text
+  to reach an unaligned ARM11 word load. The non-3DS condition is unchanged.
+
 - **Mii heads on 3DS**: `MiiFacePartsHolder::drawExtra()` skips the Wii RFL GX material setup
   and draws each head through `RFLDrawOpa`. The 3DS implementation reads the system
   `CFL_Res.dat` component archive through the host FS bridge and submits the real face, hair,
