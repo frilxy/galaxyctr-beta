@@ -151,14 +151,18 @@ int hostMovieBegin(unsigned width, unsigned height, unsigned paddedWidth, unsign
     const u32 need = workSize + 4096 + INPUT_SIZE + paddedWidth * paddedHeight * 2 * 3 + 1536 * 1024;
     rvl3DSFreeTextureMemory(need);
 
-    sInput = linearAllocFreeingTextures(INPUT_SIZE);
-    sOutput = linearAllocFreeingTextures(paddedWidth * paddedHeight * 2);
-    // mvdstdInit allocates the work buffer itself (linearAlloc): make room for it in one piece
-    // first. Nothing else allocates linear memory between this test and mvdstdInit, so the
-    // block it frees is the one mvdstdInit finds.
-    void* workRoom = sInput != NULL && sOutput != NULL ? linearAllocFreeingTextures(workSize) : NULL;
-    linearFree(workRoom);
-    Result rc = workRoom != NULL ? mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, workSize, NULL) : -1;
+    // Keep the largest block first: allocating the input and output first can split the only
+    // block large enough for the decoder's work buffer. Hold the work block while the smaller
+    // buffers are placed, then release it immediately before mvdstdInit re-allocates it.
+    sInput = NULL;
+    sOutput = NULL;
+    void* workRoom = linearAllocFreeingTextures(workSize);
+    if (workRoom != NULL) {
+        sInput = linearAllocFreeingTextures(INPUT_SIZE);
+        sOutput = linearAllocFreeingTextures(paddedWidth * paddedHeight * 2);
+        linearFree(workRoom);
+    }
+    Result rc = sInput != NULL && sOutput != NULL ? mvdstdInit(MVDMODE_VIDEOPROCESSING, MVD_INPUT_H264, MVD_OUTPUT_BGR565, workSize, NULL) : -1;
     if (R_FAILED(rc)) {
         hostLog("movie: decoder not started (0x%08lX, work buffer %lu KB, linear free %lu KB)\n", (unsigned long)rc,
                 (unsigned long)workSize / 1024, (unsigned long)linearSpaceFree() / 1024);
